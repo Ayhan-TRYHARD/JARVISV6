@@ -1,0 +1,762 @@
+name: Build JARVIS APK v6
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p Jarvis/$(dirname app/build.gradle.kts)
+          cat > Jarvis/app/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.jarvis.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jarvis.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/AndroidManifest.xml)
+          cat > Jarvis/app/src/main/AndroidManifest.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SET_ALARM"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="JARVIS" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/Brain.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/Brain.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.app.SearchManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.AlarmClock
+          import android.provider.MediaStore
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Jarvis {
+              var lang = "tr-TR"
+              var voice = ""
+              val logs = ArrayList<Pair<String, String>>()
+              var listener: ((Pair<String, String>) -> Unit)? = null
+              var onTyped: ((String) -> Unit)? = null
+              var running = false
+              var state = 0
+              private var app: Context? = null
+
+              fun init(c: Context) {
+                  if (app != null) return
+                  app = c.applicationContext
+                  val s = prefs()
+                  lang = s.getString("lang", "tr-TR") ?: "tr-TR"
+                  voice = s.getString("voice", "") ?: ""
+                  try {
+                      val a = JSONArray(s.getString("logs", "[]"))
+                      for (i in 0 until a.length()) {
+                          val o = a.getJSONObject(i)
+                          logs.add(o.getString("w") to o.getString("t"))
+                      }
+                  } catch (e: Exception) { }
+              }
+
+              private fun prefs() = app!!.getSharedPreferences("j", 0)
+              fun key(): String = prefs().getString("key", "") ?: ""
+              fun saveKey(k: String) { prefs().edit().putString("key", k.trim()).apply() }
+              fun persist() {
+                  val a = JSONArray()
+                  logs.takeLast(200).forEach { a.put(JSONObject().put("w", it.first).put("t", it.second)) }
+                  prefs().edit().putString("logs", a.toString()).putString("lang", lang).putString("voice", voice).apply()
+              }
+              fun post(who: String, text: String) {
+                  val p = who to text
+                  logs.add(p)
+                  persist()
+                  Handler(Looper.getMainLooper()).post { listener?.invoke(p) }
+              }
+          }
+
+          object Brain {
+              var lastError = ""
+              private val SYSTEM = """
+          Sen J.A.R.V.I.S.'sin: Tony Stark'ın zeki, nazik, ince kuru mizahlı yapay zeka asistanısın. Kullanıcıya "efendim" de.
+          Kullanıcı hangi dilde konuşuyorsa AYNI dilde cevap ver (Türkçe, Azerice, İngilizce, Almanca, Arapça vb.).
+          Cevapların sesli okunacak: kısa (1-3 cümle), doğal, markdown ve emoji yok.
+          Cevabın EN BAŞINA dilini [[BCP47]] olarak yaz, örnek: [[tr-TR]] Tabii efendim.
+          Telefonda işlem yapmak için cevabın sonuna, her biri ayrı satırda şu komutlardan ekle:
+          [[ACT:open_app|Uygulama adı]]
+          [[ACT:youtube|arama]]
+          [[ACT:play|şarkı veya sanatçı]]
+          [[ACT:web|arama veya https adresi]]
+          [[ACT:dial|numara]]
+          [[ACT:whatsapp|numara|mesaj]]   (numara bilinmiyorsa boş bırak: [[ACT:whatsapp||mesaj]])
+          [[ACT:sms|numara|mesaj]]
+          [[ACT:share_location|whatsapp]]   (uygulama adı boş olabilir)
+          [[ACT:camera_photo|]]
+          [[ACT:camera_video|]]
+          [[ACT:maps|yer]]
+          [[ACT:timer|saniye]]
+          [[ACT:alarm|SS:DD]]
+          [[ACT:torch|on veya off]]
+          [[ACT:settings|wifi / data / bluetooth / location / airplane / sound / display / main]]
+          ÖNEMLİ: Mesajı, fotoğrafı veya konumu kendin GÖNDEREMEZSİN; sadece ilgili ekranı açarsın ve son "gönder" tuşuna kullanıcı basar, bunu söyle.
+          Mobil veriyi veya wifi'yi kendin açıp kapatamazsın (Android izin vermez); ilgili paneli açarsın, kullanıcı dokunur.
+          Yapay fotoğraf veya video ÜRETEMEZSİN; kamerayı açabilirsin. Asla yapmadığın bir şeyi yaptım deme. Bilmediğini uydurma.
+          Komut gerekmiyorsa komut ekleme.
+          """.trimIndent()
+              private val history = ArrayList<Pair<String, String>>()
+
+              fun ask(key: String, text: String): String {
+                  history.add("user" to text)
+                  while (history.size > 12) history.removeAt(0)
+                  while (history.isNotEmpty() && history[0].first != "user") history.removeAt(0)
+                  val contents = JSONArray()
+                  history.forEach {
+                      contents.put(JSONObject().put("role", if (it.first == "user") "user" else "model")
+                          .put("parts", JSONArray().put(JSONObject().put("text", it.second))))
+                  }
+                  val body = JSONObject()
+                      .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
+                      .put("contents", contents)
+                      .put("generationConfig", JSONObject().put("maxOutputTokens", 1200))
+                  var last = 0
+                  var detail = ""
+                  for (m in listOf("gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite")) {
+                      try {
+                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent").openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 40000; c.doOutput = true
+                          c.setRequestProperty("x-goog-api-key", key)
+                          c.setRequestProperty("content-type", "application/json")
+                          c.outputStream.use { it.write(body.toString().toByteArray()) }
+                          val code = c.responseCode
+                          val s = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                          last = code
+                          if (code in 200..299) {
+                              val parts = JSONObject(s).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                              val sb = StringBuilder()
+                              for (i in 0 until parts.length()) {
+                                  val p = parts.getJSONObject(i)
+                                  if (!p.optBoolean("thought") && p.has("text")) sb.append(p.getString("text"))
+                              }
+                              val t = sb.toString().trim()
+                              if (t.isNotEmpty()) { history.add("assistant" to t); return t }
+                              detail = "Boş cevap geldi ($m)"
+                          } else {
+                              detail = "HTTP " + code + " ($m): " + s.take(160)
+                          }
+                      } catch (e: Exception) { last = -1; detail = "Bağlantı hatası: " + e.message }
+                  }
+                  history.removeAt(history.size - 1)
+                  lastError = detail
+                  return if (last == 429) "[[tr-TR]] Efendim, ücretsiz kullanım sınırına ulaştık. Biraz sonra tekrar deneyin."
+                  else "[[tr-TR]] Efendim, bir hata oluştu. Ayrıntı ekranda yazıyor."
+              }
+
+              fun act(c: Context, type: String, arg: String): Boolean =
+                  try { doAct(c, type, arg.trim()) } catch (e: Exception) { false }
+
+              private fun go(c: Context, i: Intent): Boolean { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); c.startActivity(i); return true }
+              private fun view(c: Context, url: String): Boolean = go(c, Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+              private fun share(c: Context, text: String, pkg: String): Boolean {
+                  val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                  if (pkg.contains("whatsapp", true)) i.setPackage("com.whatsapp")
+                  return go(c, Intent.createChooser(i, "Gönder"))
+              }
+              private fun lastLocation(c: Context): android.location.Location? {
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+                  return try { lm.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time } } catch (e: SecurityException) { null }
+              }
+
+              private fun doAct(c: Context, type: String, arg: String): Boolean {
+                  val pm = c.packageManager
+                  val parts = arg.split("|", limit = 2)
+                  return when (type) {
+                      "open_app" -> {
+                          val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                          val a = apps.firstOrNull { it.loadLabel(pm).toString().equals(arg, true) }
+                              ?: apps.firstOrNull { it.loadLabel(pm).toString().contains(arg, true) }
+                          val i = a?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                          if (i == null) false else go(c, i)
+                      }
+                      "youtube" -> view(c, "https://www.youtube.com/results?search_query=" + Uri.encode(arg))
+                      "play" -> {
+                          val m = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                              .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                              .putExtra(SearchManager.QUERY, arg)
+                          try { go(c, m) } catch (e: Exception) { view(c, "https://www.youtube.com/results?search_query=" + Uri.encode(arg)) }
+                      }
+                      "web" -> view(c, if (arg.startsWith("http")) arg else "https://www.google.com/search?q=" + Uri.encode(arg))
+                      "dial" -> go(c, Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + arg)))
+                      "maps" -> view(c, "geo:0,0?q=" + Uri.encode(arg))
+                      "whatsapp" -> {
+                          val num = parts[0].filter { it.isDigit() }
+                          val msg = if (parts.size > 1) parts[1] else ""
+                          if (num.isEmpty()) share(c, msg, "whatsapp") else view(c, "https://wa.me/" + num + "?text=" + Uri.encode(msg))
+                      }
+                      "sms" -> {
+                          val msg = if (parts.size > 1) parts[1] else ""
+                          go(c, Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + parts[0].trim())).putExtra("sms_body", msg))
+                      }
+                      "share_location" -> {
+                          val loc = lastLocation(c)
+                          if (loc == null) false else share(c, "https://maps.google.com/?q=" + loc.latitude + "," + loc.longitude, arg)
+                      }
+                      "camera_photo" -> go(c, Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+                      "camera_video" -> go(c, Intent(MediaStore.ACTION_VIDEO_CAPTURE))
+                      "timer" -> go(c, Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, arg.toInt()).putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                      "alarm" -> {
+                          val p = arg.split(":")
+                          go(c, Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, p[0].trim().toInt()).putExtra(AlarmClock.EXTRA_MINUTES, p[1].trim().toInt()).putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                      }
+                      "torch" -> {
+                          val cm = c.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                          cm.setTorchMode(cm.cameraIdList[0], arg.equals("on", true))
+                          true
+                      }
+                      "settings" -> {
+                          val a = when (arg.lowercase()) {
+                              "wifi" -> "android.settings.WIFI_SETTINGS"
+                              "data" -> "android.settings.panel.action.INTERNET_CONNECTIVITY"
+                              "bluetooth" -> "android.settings.BLUETOOTH_SETTINGS"
+                              "location" -> "android.settings.LOCATION_SOURCE_SETTINGS"
+                              "airplane" -> "android.settings.AIRPLANE_MODE_SETTINGS"
+                              "sound" -> "android.settings.SOUND_SETTINGS"
+                              "display" -> "android.settings.DISPLAY_SETTINGS"
+                              else -> "android.settings.SETTINGS"
+                          }
+                          go(c, Intent(a))
+                      }
+                      else -> false
+                  }
+              }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/JarvisService.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/JarvisService.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          class JarvisService : Service() {
+              private var sr: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private val h = Handler(Looper.getMainLooper())
+              private var speaking = false
+              private var busy = false
+              private var awakeUntil = 0L
+              private val wake = Regex("(jarvis|jarvıs|carvis|cervis|çarvis|jarves|jervis)")
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Jarvis.init(this)
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("j", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "j").setContentTitle("J.A.R.V.I.S. dinliyor")
+                      .setContentText("\"Jarvis\" demeniz yeterli efendim").setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) else startForeground(1, n)
+                  Jarvis.running = true
+                  Jarvis.onTyped = { t -> h.post { if (!busy) runCommand(t) } }
+                  tts = TextToSpeech(this) { st ->
+                      if (st != TextToSpeech.SUCCESS) Jarvis.post("Sistem", "Konuşma motoru başlatılamadı. Telefonda 'Metinden sese' (Google Konuşma Servisi) kurulu olmalı.")
+                      tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(id: String?) {}
+                          override fun onError(id: String?) { speaking = false; h.post { Jarvis.state = 0; listen() } }
+                          override fun onDone(id: String?) { speaking = false; h.post { Jarvis.state = 0; listen() } }
+                      })
+                      h.post { listen() }
+                  }
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int = START_STICKY
+
+              override fun onDestroy() {
+                  Jarvis.running = false
+                  Jarvis.state = 0
+                  Jarvis.onTyped = null
+                  sr?.destroy(); tts?.shutdown(); super.onDestroy()
+              }
+
+              private fun listen() {
+                  if (speaking || busy || !Jarvis.running) return
+                  if (sr == null) {
+                      sr = SpeechRecognizer.createSpeechRecognizer(this)
+                      sr!!.setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(t: Int, p: Bundle?) {}
+                          override fun onError(e: Int) { h.postDelayed({ listen() }, 600) }
+                          override fun onResults(r: Bundle?) {
+                              val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (t.isNullOrBlank()) listen() else handle(t)
+                          }
+                      })
+                  }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Jarvis.lang)
+                  Jarvis.state = 1
+                  try { sr!!.startListening(i) } catch (e: Exception) { h.postDelayed({ listen() }, 1000) }
+              }
+
+              private fun handle(text: String) {
+                  val t = text.trim()
+                  val m = wake.find(t.lowercase())
+                  val awake = System.currentTimeMillis() < awakeUntil
+                  if (m == null && !awake) { listen(); return }
+                  val cmd = (if (m != null) t.substring(m.range.last + 1) else t).trim(' ', ',', '.', '!')
+                  if (cmd.isEmpty()) { awakeUntil = System.currentTimeMillis() + 10000; say("Efendim?", Jarvis.lang); return }
+                  runCommand(cmd)
+              }
+
+              private fun runCommand(cmd: String) {
+                  sr?.cancel()
+                  Jarvis.post("Siz", cmd)
+                  busy = true
+                  Jarvis.state = 2
+                  Thread {
+                      val reply = try { Brain.ask(Jarvis.key(), cmd) } catch (e: Exception) {
+                          Brain.lastError = "Hata: " + e.message
+                          "[[tr-TR]] Bağlantı sorunu yaşıyorum efendim."
+                      }
+                      h.post { finish(reply) }
+                  }.start()
+              }
+
+              private fun finish(reply: String) {
+                  val lang = Regex("^\\s*\\[\\[([A-Za-z-]+)\\]\\]").find(reply)?.groupValues?.get(1) ?: Jarvis.lang
+                  val acts = Regex("\\[\\[ACT:(\\w+)\\|([^\\]]*)\\]\\]").findAll(reply).toList()
+                  val spoken = reply.replace(Regex("^\\s*\\[\\[[A-Za-z-]+\\]\\]"), "").replace(Regex("\\[\\[ACT:[^\\]]*\\]\\]"), "").trim()
+                  busy = false
+                  awakeUntil = System.currentTimeMillis() + 12000
+                  if (Brain.lastError.isNotEmpty()) { Jarvis.post("Sistem", Brain.lastError); Brain.lastError = "" }
+                  if (spoken.isNotEmpty()) Jarvis.post("Jarvis", spoken)
+                  acts.forEach {
+                      val type = it.groupValues[1]
+                      if (!Brain.act(this, type, it.groupValues[2])) {
+                          Jarvis.post("Sistem", if (type == "share_location") "Konum alınamadı. Konum açık olmalı ve Haritalar uygulamasını bir kez açmanız gerekebilir." else "İşlem yapılamadı: " + type)
+                      }
+                  }
+                  if (spoken.isEmpty()) listen() else say(spoken, lang)
+              }
+
+              private fun say(text: String, lang: String) {
+                  speaking = true
+                  Jarvis.state = 3
+                  sr?.cancel()
+                  val loc = Locale.forLanguageTag(lang)
+                  val r = tts?.setLanguage(loc)
+                  if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                      Jarvis.post("Sistem", "Bu dil için telefonda ses yüklü değil. Ayarlar > Genel yönetim > Dil > Metinden sese bölümünden ses verisini indirin.")
+                  if (Jarvis.voice.isNotEmpty()) {
+                      val v = tts?.voices?.firstOrNull { it.name == Jarvis.voice }
+                      if (v != null && v.locale.language == loc.language) tts?.voice = v
+                  }
+                  tts?.setPitch(0.8f)
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u")
+                  h.postDelayed({ if (speaking) { speaking = false; listen() } }, 30000)
+              }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/MainActivity.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/MainActivity.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.speech.tts.TextToSpeech
+          import android.view.Gravity
+          import android.widget.*
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private lateinit var box: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var status: TextView
+              private lateinit var startBtn: Button
+              private lateinit var input: EditText
+              private var reader: TextToSpeech? = null
+              private var readerReady = false
+              private var voiceTts: TextToSpeech? = null
+              private val langs = arrayOf("tr-TR", "en-US", "az-AZ", "de-DE", "fr-FR", "es-ES", "it-IT", "ru-RU", "ar-SA", "pt-BR", "ja-JP", "zh-CN")
+
+              private fun btn(t: String, a: () -> Unit) = Button(this).apply {
+                  text = t; setOnClickListener { a() }
+                  layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  Jarvis.init(this)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#030b14")); setPadding(24, 56, 24, 24) }
+                  root.addView(TextView(this).apply { text = "J.A.R.V.I.S."; textSize = 26f; setTextColor(Color.parseColor("#19c8ff")); gravity = Gravity.CENTER; letterSpacing = 0.3f })
+                  status = TextView(this).apply { textSize = 12f; setTextColor(Color.parseColor("#5b8da3")); gravity = Gravity.CENTER; setPadding(0, 8, 0, 12) }
+                  root.addView(status)
+                  root.addView(ReactorView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, (resources.displayMetrics.density * 190).toInt()) })
+                  box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  scroll = ScrollView(this).apply { addView(box); layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
+                  root.addView(scroll)
+
+                  val inRow = LinearLayout(this)
+                  input = EditText(this).apply {
+                      hint = "Yazarak komut verin…"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                  }
+                  inRow.addView(input)
+                  inRow.addView(Button(this).apply { text = "➤"; setOnClickListener { sendTyped() } })
+                  root.addView(inRow)
+
+                  val row1 = LinearLayout(this)
+                  startBtn = btn("Başlat") { toggle() }
+                  row1.addView(startBtn)
+                  row1.addView(btn("Dil") { cycleLang() })
+                  row1.addView(btn("Ses") { pickVoice() })
+                  root.addView(row1)
+                  val row2 = LinearLayout(this)
+                  row2.addView(btn("API") { askKey() })
+                  row2.addView(btn("Geçmişi sil") { clearAll() })
+                  root.addView(row2)
+                  setContentView(root)
+
+                  Jarvis.logs.forEach { addMsg(it) }
+                  Jarvis.listener = { addMsg(it) }
+                  refresh()
+                  val need = ArrayList<String>()
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO)
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.POST_NOTIFICATIONS)
+                  if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
+                  if (Jarvis.key().isEmpty()) askKey()
+              }
+
+              private fun addMsg(p: Pair<String, String>) {
+                  val tv = TextView(this)
+                  tv.text = p.first + ": " + p.second
+                  tv.textSize = 15f
+                  tv.setTextColor(Color.parseColor(if (p.first == "Siz") "#ffffff" else if (p.first == "Sistem") "#ffb84d" else "#bfefff"))
+                  tv.setBackgroundColor(Color.parseColor("#08202f"))
+                  tv.setPadding(24, 16, 24, 16)
+                  val lp = LinearLayout.LayoutParams(-1, -2)
+                  lp.setMargins(0, 0, 0, 12)
+                  tv.layoutParams = lp
+                  tv.setOnClickListener { menu(p, tv) }
+                  box.addView(tv)
+                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+              }
+
+              private fun menu(p: Pair<String, String>, v: TextView) {
+                  AlertDialog.Builder(this).setItems(arrayOf("Kopyala", "Sesli oku", "Paylaş", "Sil")) { _, w ->
+                      when (w) {
+                          0 -> {
+                              (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("jarvis", p.second))
+                              Toast.makeText(this, "Kopyalandı", Toast.LENGTH_SHORT).show()
+                          }
+                          1 -> readAloud(p.second)
+                          2 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, p.second), "Paylaş"))
+                          3 -> { Jarvis.logs.remove(p); Jarvis.persist(); box.removeView(v) }
+                          else -> {}
+                      }
+                  }.show()
+              }
+
+              private fun applyVoice(t: TextToSpeech) {
+                  val loc = Locale.forLanguageTag(Jarvis.lang)
+                  t.setLanguage(loc)
+                  t.setPitch(0.8f)
+                  if (Jarvis.voice.isNotEmpty()) {
+                      val v = t.voices?.firstOrNull { it.name == Jarvis.voice }
+                      if (v != null && v.locale.language == loc.language) t.voice = v
+                  }
+              }
+
+              private fun readAloud(text: String) {
+                  if (reader == null) {
+                      reader = TextToSpeech(this) { s ->
+                          readerReady = s == TextToSpeech.SUCCESS
+                          val r = reader
+                          if (readerReady && r != null) { applyVoice(r); r.speak(text, TextToSpeech.QUEUE_FLUSH, null, "r") }
+                      }
+                  } else if (readerReady) {
+                      val r = reader
+                      if (r != null) { applyVoice(r); r.speak(text, TextToSpeech.QUEUE_FLUSH, null, "r") }
+                  }
+              }
+
+              private fun pickVoice() {
+                  voiceTts?.shutdown()
+                  voiceTts = TextToSpeech(this) { st ->
+                      val t = voiceTts
+                      if (st == TextToSpeech.SUCCESS && t != null) {
+                          val lang = Locale.forLanguageTag(Jarvis.lang).language
+                          val vs = (t.voices ?: emptySet()).filter { it.locale.language == lang }.sortedBy { it.name }
+                          runOnUiThread {
+                              if (vs.isEmpty()) {
+                                  Toast.makeText(this, "Bu dil için ses bulunamadı. Telefon ayarlarından Metinden sese verisini indirin.", Toast.LENGTH_LONG).show()
+                              } else {
+                                  val names = vs.mapIndexed { i, v -> "Ses " + (i + 1) + "  (" + v.name + ")" }.toTypedArray()
+                                  AlertDialog.Builder(this).setTitle("Bir ses seçin, hemen dinlersiniz").setItems(names) { _, w ->
+                                      Jarvis.voice = vs[w].name
+                                      Jarvis.persist()
+                                      t.setLanguage(Locale.forLanguageTag(Jarvis.lang))
+                                      t.voice = vs[w]
+                                      t.setPitch(0.8f)
+                                      t.speak("Merhaba efendim, ben Jarvis.", TextToSpeech.QUEUE_FLUSH, null, "p")
+                                      Toast.makeText(this, "Seçildi. Beğenmezseniz Ses düğmesine tekrar basın.", Toast.LENGTH_LONG).show()
+                                  }.show()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private fun sendTyped() {
+                  val t = input.text.toString().trim()
+                  if (t.isEmpty()) return
+                  val f = Jarvis.onTyped
+                  if (f == null) Toast.makeText(this, "Önce Başlat'a basın", Toast.LENGTH_SHORT).show()
+                  else { input.setText(""); f(t) }
+              }
+
+              private fun clearAll() {
+                  AlertDialog.Builder(this).setTitle("Tüm geçmiş silinsin mi?").setPositiveButton("Sil") { _, _ ->
+                      Jarvis.logs.clear(); Jarvis.persist(); box.removeAllViews()
+                  }.setNegativeButton("Vazgeç", null).show()
+              }
+
+              private fun refresh() {
+                  startBtn.text = if (Jarvis.running) "Durdur" else "Başlat"
+                  status.text = (if (Jarvis.running) "Dinliyor: \"Jarvis\" deyin" else "Kapalı") + "  |  Dil: " + Locale.forLanguageTag(Jarvis.lang).displayLanguage
+              }
+
+              private fun toggle() {
+                  val s = Intent(this, JarvisService::class.java)
+                  if (Jarvis.running) { stopService(s); Jarvis.running = false; Jarvis.state = 0 }
+                  else {
+                      if (Jarvis.key().isEmpty()) { askKey(); return }
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return }
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Uygulamaları arka plandan açabilmem için 'Diğer uygulamaların üzerinde göster' iznini verin", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      }
+                      startForegroundService(s)
+                      Jarvis.running = true
+                  }
+                  refresh()
+              }
+
+              private fun cycleLang() {
+                  Jarvis.lang = langs[(langs.indexOf(Jarvis.lang) + 1) % langs.size]
+                  Jarvis.voice = ""
+                  Jarvis.persist()
+                  refresh()
+              }
+
+              private fun askKey() {
+                  val e = EditText(this).apply { hint = "AIza..."; setText(Jarvis.key()) }
+                  AlertDialog.Builder(this).setTitle("Gemini API anahtarı").setView(e)
+                      .setPositiveButton("Kaydet") { _, _ -> Jarvis.saveKey(e.text.toString()) }.show()
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+              override fun onDestroy() { Jarvis.listener = null; reader?.shutdown(); voiceTts?.shutdown(); super.onDestroy() }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/ReactorView.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/ReactorView.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.sin
+
+          class ReactorView(c: Context) : View(c) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var last = System.nanoTime()
+              private var t = 0f
+              private var a = 0f
+
+              override fun onDraw(cv: Canvas) {
+                  val now = System.nanoTime()
+                  val dt = (now - last) / 1e9f
+                  last = now
+                  t += dt
+                  val st = Jarvis.state
+                  a += when (st) { 3 -> 90f; 2 -> 220f; 1 -> 60f; else -> 25f } * dt
+                  val col = when (st) { 1 -> 0xFF4DFF9D.toInt(); 2 -> 0xFFB58CFF.toInt(); 3 -> 0xFFFFB84D.toInt(); else -> 0xFF19C8FF.toInt() }
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val r = minOf(cx, cy) * 0.92f
+
+                  p.shader = null
+                  p.style = Paint.Style.STROKE
+                  p.color = col
+                  p.alpha = 220
+                  p.strokeWidth = r * 0.03f
+                  p.pathEffect = DashPathEffect(floatArrayOf(r * 0.12f, r * 0.08f), a)
+                  cv.drawCircle(cx, cy, r, p)
+                  p.alpha = 160
+                  p.strokeWidth = r * 0.025f
+                  p.pathEffect = DashPathEffect(floatArrayOf(r * 0.02f, r * 0.07f), -a * 1.6f)
+                  cv.drawCircle(cx, cy, r * 0.78f, p)
+                  p.pathEffect = null
+                  p.alpha = 200
+                  p.strokeWidth = r * 0.035f
+                  cv.drawCircle(cx, cy, r * 0.56f, p)
+
+                  val rect = RectF(cx - r * 0.67f, cy - r * 0.67f, cx + r * 0.67f, cy + r * 0.67f)
+                  p.alpha = 255
+                  p.strokeWidth = r * 0.05f
+                  for (i in 0 until 3) cv.drawArc(rect, a * 1.3f + i * 120f, 55f, false, p)
+
+                  if (st == 3) {
+                      for (i in 0 until 3) {
+                          val f = (t * 0.9f + i / 3f) % 1f
+                          p.alpha = ((1f - f) * 160).toInt()
+                          p.strokeWidth = r * 0.02f
+                          cv.drawCircle(cx, cy, r * (0.25f + 0.75f * f), p)
+                      }
+                  }
+
+                  val pulse = when (st) {
+                      3 -> 0.5f + 0.5f * abs(sin(t * 9f)) * (0.6f + 0.4f * sin(t * 3.7f))
+                      2 -> 0.5f + 0.5f * sin(t * 14f)
+                      1 -> 0.5f + 0.5f * sin(t * 5f)
+                      else -> 0.5f + 0.5f * sin(t * 2f)
+                  }
+                  val coreR = r * (0.2f + 0.08f * pulse)
+                  p.style = Paint.Style.FILL
+                  p.alpha = 255
+                  p.shader = RadialGradient(cx, cy, coreR * 2.2f, intArrayOf(Color.WHITE, col, Color.TRANSPARENT), floatArrayOf(0f, 0.4f, 1f), Shader.TileMode.CLAMP)
+                  cv.drawCircle(cx, cy, coreR * 2.2f, p)
+                  p.shader = null
+                  postInvalidateOnAnimation()
+              }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/res/drawable/ic_launcher_background.xml)
+          cat > Jarvis/app/src/main/res/drawable/ic_launcher_background.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#030b14"/>
+          </shape>
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/res/drawable/ic_launcher_foreground.xml)
+          cat > Jarvis/app/src/main/res/drawable/ic_launcher_foreground.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#19c8ff" android:fillAlpha="0.14" android:pathData="M23.00,54.00 a31,31 0 1,1 62,0 a31,31 0 1,1 -62,0"/>
+              <path android:strokeColor="#19c8ff" android:strokeWidth="3" android:pathData="M23.00,54.00 a31,31 0 1,1 62,0 a31,31 0 1,1 -62,0"/>
+              <path android:fillColor="#8aeaff" android:pathData="M56.40,26.60 A27.5,27.5 0 0,1 68.16,30.43 L63.01,39.00 A17.5,17.5 0 0,0 55.53,36.57 Z M72.04,33.25 A27.5,27.5 0 0,1 79.31,43.25 L70.11,47.16 A17.5,17.5 0 0,0 65.48,40.79 Z M80.80,47.81 A27.5,27.5 0 0,1 80.80,60.19 L71.05,57.94 A17.5,17.5 0 0,0 71.05,50.06 Z M79.31,64.75 A27.5,27.5 0 0,1 72.04,74.75 L65.48,67.21 A17.5,17.5 0 0,0 70.11,60.84 Z M68.16,77.57 A27.5,27.5 0 0,1 56.40,81.40 L55.53,71.43 A17.5,17.5 0 0,0 63.01,69.00 Z M51.60,81.40 A27.5,27.5 0 0,1 39.84,77.57 L44.99,69.00 A17.5,17.5 0 0,0 52.47,71.43 Z M35.96,74.75 A27.5,27.5 0 0,1 28.69,64.75 L37.89,60.84 A17.5,17.5 0 0,0 42.52,67.21 Z M27.20,60.19 A27.5,27.5 0 0,1 27.20,47.81 L36.95,50.06 A17.5,17.5 0 0,0 36.95,57.94 Z M28.69,43.25 A27.5,27.5 0 0,1 35.96,33.25 L42.52,40.79 A17.5,17.5 0 0,0 37.89,47.16 Z M39.84,30.43 A27.5,27.5 0 0,1 51.60,26.60 L52.47,36.57 A17.5,17.5 0 0,0 44.99,39.00 Z"/>
+              <path android:strokeColor="#19c8ff" android:strokeWidth="2.2" android:pathData="M39.50,54.00 a14.5,14.5 0 1,1 29.0,0 a14.5,14.5 0 1,1 -29.0,0"/>
+              <path android:fillColor="#19c8ff" android:fillAlpha="0.45" android:pathData="M41.00,54.00 a13,13 0 1,1 26,0 a13,13 0 1,1 -26,0"/>
+              <path android:fillColor="#e8fbff" android:pathData="M45.50,54.00 a8.5,8.5 0 1,1 17.0,0 a8.5,8.5 0 1,1 -17.0,0"/>
+          </vector>
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml)
+          cat > Jarvis/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname build.gradle.kts)
+          cat > Jarvis/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname gradle.properties)
+          cat > Jarvis/gradle.properties <<'JARVIS_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.nonTransitiveRClass=true
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname settings.gradle.kts)
+          cat > Jarvis/settings.gradle.kts <<'JARVIS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+      - name: Build APK
+        working-directory: Jarvis
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-APK-v6
+          path: Jarvis/app/build/outputs/apk/debug/app-debug.apk
